@@ -61,7 +61,7 @@ func deriveSummary(obj map[string]interface{}) map[string]interface{} {
 				if keepFindings && id != "" {
 					title, _ := vulnerability["title"].(string)
 					if len(title) > maxFindingTitle {
-						title = title[:maxFindingTitle]
+						title = strings.ToValidUTF8(title[:maxFindingTitle], "")
 					}
 					findings = append(findings, []interface{}{
 						id, severity, stringValue(vulnerability["resource"]),
