@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
-import { ChevronDown, ChevronRight, Download, ExternalLink, Loader2, Search, ShieldCheck, Wrench } from "lucide-react"
+import { useSearchParams } from "react-router-dom"
+import { ChevronDown, ChevronRight, Download, ExternalLink, Flame, Loader2, Search, ShieldCheck, Wrench, X } from "lucide-react"
 import { api, type ReportRef, type VulnerabilityEntry, type VulnerabilityList } from "../api/client"
 import { Button } from "./ui/button"
 import { useDebounce } from "../hooks/useDebounce"
@@ -7,6 +8,7 @@ import { getSeverityBadgeColor } from "../lib/severity"
 import { advisoryLinks } from "../lib/advisory"
 import { downloadCSV, downloadJSON, exportFilename } from "../lib/export"
 import { cn } from "../lib/utils"
+import { toast } from "../lib/toast"
 
 interface CveViewProps {
   cluster?: string
@@ -16,13 +18,31 @@ interface CveViewProps {
 
 const SEVERITIES = ["critical", "high", "medium", "low", "unknown"] as const
 const PAGE = 100
+const EXPORT_LIMIT = 5000
 
 // Every distinct vulnerability in the selected scope, with the workloads,
 // images and packages it affects.
 export function CveView({ cluster, namespace, onOpenReport }: CveViewProps) {
-  const [search, setSearch] = useState("")
-  const [severity, setSeverity] = useState<string>("")
-  const [fixableOnly, setFixableOnly] = useState(false)
+  // The filters live in the URL, so a filtered list can be linked to.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const search = searchParams.get("search") ?? ""
+  const severity = searchParams.get("severity") ?? ""
+  const fixableOnly = searchParams.get("fixable") === "true"
+  const exploitedOnly = searchParams.get("exploited") === "true"
+  const image = searchParams.get("image") ?? ""
+  const setFilter = (updates: Record<string, string>) => setSearchParams((previous) => {
+    const next = new URLSearchParams(previous)
+    for (const [key, value] of Object.entries(updates)) {
+      if (value) next.set(key, value)
+      else next.delete(key)
+    }
+    return next
+  }, { replace: true })
+  const severities = severity ? severity.split(",") : []
+  const toggleSeverity = (sev: string) => setFilter({
+    severity: sev === "" ? "" : SEVERITIES.filter((other) => (other === sev) !== severities.includes(other)).join(","),
+  })
+  const [exporting, setExporting] = useState(false)
   const [data, setData] = useState<VulnerabilityList | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>()
@@ -30,28 +50,47 @@ export function CveView({ cluster, namespace, onOpenReport }: CveViewProps) {
   const [visible, setVisible] = useState(PAGE)
   const debouncedSearch = useDebounce(search, 300)
 
+  const filter = useMemo(() => ({
+    cluster, namespace, search: debouncedSearch, severity, fixable: fixableOnly, exploited: exploitedOnly, image,
+  }), [cluster, namespace, debouncedSearch, severity, fixableOnly, exploitedOnly, image])
+
   useEffect(() => {
     const controller = new AbortController()
     void Promise.resolve().then(() => {
       setLoading(true)
       setError(undefined)
       setVisible(PAGE)
-      api.getVulnerabilities({ cluster, namespace, search: debouncedSearch, severity, fixable: fixableOnly }, controller.signal)
+      api.getVulnerabilities(filter, controller.signal)
         .then(setData)
         .catch((err) => {
           if (!(err instanceof Error && err.name === "AbortError")) setError(err instanceof Error ? err.message : "Failed to load vulnerabilities")
         })
-        .finally(() => setLoading(false))
+        .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     })
     return () => controller.abort()
-  }, [cluster, namespace, debouncedSearch, severity, fixableOnly])
+  }, [filter])
 
   const items = useMemo(() => data?.items ?? [], [data])
+  const unlisted = SEVERITIES.filter((sev) => data?.summary.severities[sev].unlisted)
 
-  const exportRows = () =>
-    items.flatMap((item) =>
+  // The page may show only the first ones: an export asks for all of them.
+  const exportAll = async (save: (all: VulnerabilityEntry[]) => void) => {
+    setExporting(true)
+    try {
+      const all = data?.truncated ? await api.getVulnerabilities({ ...filter, limit: EXPORT_LIMIT }) : data
+      if (all?.truncated) toast(`Only the first ${EXPORT_LIMIT} vulnerabilities were exported.`, "error")
+      save(all?.items ?? [])
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Export failed", "error")
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const exportRows = (all: VulnerabilityEntry[]) =>
+    all.flatMap((item) =>
       item.occurrences.map((o) => ({
-        id: item.id, severity: item.severity, title: item.title, cluster: o.cluster, namespace: o.namespace,
+        id: item.id, severity: item.severity, exploited: item.exploited, title: item.title, cluster: o.cluster, namespace: o.namespace,
         workload: o.workload, workload_kind: o.workload_kind, image: o.image, package: o.package,
         installed: o.installed, fixed: o.fixed, report: o.report,
       })),
@@ -67,12 +106,12 @@ export function CveView({ cluster, namespace, onOpenReport }: CveViewProps) {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" className="gap-1.5" disabled={!items.length}
-            onClick={() => downloadCSV(exportRows(), ["id", "severity", "title", "cluster", "namespace", "workload", "workload_kind", "image", "package", "installed", "fixed", "report"], exportFilename("vulnerabilities", "csv"))}>
+          <Button variant="outline" size="sm" className="gap-1.5" disabled={!items.length || loading || exporting}
+            onClick={() => void exportAll((all) => downloadCSV(exportRows(all), ["id", "severity", "exploited", "title", "cluster", "namespace", "workload", "workload_kind", "image", "package", "installed", "fixed", "report"], exportFilename("vulnerabilities", "csv")))}>
             <Download className="h-4 w-4" />CSV
           </Button>
-          <Button variant="outline" size="sm" className="gap-1.5" disabled={!items.length}
-            onClick={() => downloadJSON(items, exportFilename("vulnerabilities", "json"))}>
+          <Button variant="outline" size="sm" className="gap-1.5" disabled={!items.length || loading || exporting}
+            onClick={() => void exportAll((all) => downloadJSON(all, exportFilename("vulnerabilities", "json")))}>
             <Download className="h-4 w-4" />JSON
           </Button>
         </div>
@@ -87,25 +126,37 @@ export function CveView({ cluster, namespace, onOpenReport }: CveViewProps) {
             className="w-full pl-10 pr-3 py-2.5 rounded-xl border bg-background text-sm outline-none focus:ring-2 focus:ring-primary/50"
             placeholder="CVE ID, title, package, workload or image…"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => setFilter({ search: e.target.value })}
           />
         </div>
-        <div className="flex flex-wrap gap-1" role="group" aria-label="Severity">
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Filters">
+          <Button size="sm" variant={exploitedOnly ? "default" : "outline"} className="h-10 text-xs gap-1.5" aria-pressed={exploitedOnly}
+            title="Attackers are known to use these: fix them first" onClick={() => setFilter({ exploited: exploitedOnly ? "" : "true" })}>
+            <Flame className="h-3.5 w-3.5" />Exploited <Count value={data?.facets.exploited} />
+          </Button>
           {["", ...SEVERITIES].map((sev) => (
-            <Button key={sev || "all"} size="sm" variant={severity === sev ? "default" : "outline"} className="h-10 text-xs capitalize"
-              aria-pressed={severity === sev} onClick={() => setSeverity(sev)}>
-              {sev || "All"}
+            <Button key={sev || "all"} size="sm" variant={(sev ? severities.includes(sev) : !severity) ? "default" : "outline"} className="h-10 text-xs gap-1.5 capitalize"
+              aria-pressed={sev ? severities.includes(sev) : !severity} onClick={() => toggleSeverity(sev)}>
+              {sev || "All"} {sev && <Count value={data?.facets.severities[sev as keyof typeof data.facets.severities]} />}
             </Button>
           ))}
           <Button size="sm" variant={fixableOnly ? "default" : "outline"} className="h-10 text-xs gap-1.5" aria-pressed={fixableOnly}
-            onClick={() => setFixableOnly((value) => !value)}>
-            <Wrench className="h-3.5 w-3.5" />Fixable only
+            onClick={() => setFilter({ fixable: fixableOnly ? "" : "true" })}>
+            <Wrench className="h-3.5 w-3.5" />Fixable only <Count value={data?.facets.fixable} />
           </Button>
         </div>
       </div>
 
+      {image && (
+        <button onClick={() => setFilter({ image: "" })} aria-label={`Remove the filter on image ${image}`}
+          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border bg-muted/50 px-2 py-1 text-xs hover:bg-muted">
+          <span className="text-muted-foreground">Image</span><span className="font-mono break-all">{image}</span><X className="h-3.5 w-3.5 flex-shrink-0" />
+        </button>
+      )}
+
       <p className="text-sm text-muted-foreground" aria-live="polite">
-        {loading ? "Loading…" : data ? `${data.total.toLocaleString()} vulnerabilities${data.truncated ? ` (first ${items.length} shown, narrow the filter)` : ""}` : ""}
+        {loading ? "Loading…" : data ? `${data.total.toLocaleString()} distinct vulnerabilities${data.truncated ? ` (first ${items.length} shown, an export has all)` : ""}` : ""}
+        {unlisted.length > 0 && ` · most ${unlisted.join(", ")} findings are only counted in the reports, not listed`}
       </p>
 
       {error && <p className="text-sm text-destructive">{error}</p>}
@@ -139,6 +190,10 @@ export function CveView({ cluster, namespace, onOpenReport }: CveViewProps) {
   )
 }
 
+function Count({ value }: { value?: number }) {
+  return value === undefined ? null : <span className="tabular-nums opacity-60">{value.toLocaleString()}</span>
+}
+
 function CveRow({ item, open, onToggle, onOpenReport }: { item: VulnerabilityEntry; open: boolean; onToggle: () => void; onOpenReport: (ref: ReportRef) => void }) {
   const panelId = `cve-${item.id}`
   return (
@@ -150,6 +205,11 @@ function CveRow({ item, open, onToggle, onOpenReport }: { item: VulnerabilityEnt
           <div className="flex flex-wrap items-center gap-2">
             <span className={cn("text-[10px] font-bold uppercase px-1.5 py-0.5 rounded", getSeverityBadgeColor(item.severity))}>{item.severity}</span>
             <span className="font-mono text-sm font-semibold">{item.id}</span>
+            {item.exploited && (
+              <span className="inline-flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                <Flame className="h-3 w-3" aria-hidden="true" />exploited
+              </span>
+            )}
             {item.fixable
               ? <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-green-500/10 text-green-700 dark:text-green-400">fix available</span>
               : <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-muted text-muted-foreground">no fix yet</span>}

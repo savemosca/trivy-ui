@@ -1,7 +1,7 @@
 import * as React from "react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../api/client"
-import type { ClusterOverview, TrendRecord, WorkloadSummary } from "../api/client"
+import type { ClusterOverview, ImageEntry, TrendRecord, VulnerabilityList, WorkloadSummary } from "../api/client"
 import {
   Shield,
   AlertTriangle,
@@ -19,6 +19,8 @@ import {
   Layers,
   ChevronRight,
   HelpCircle,
+  Flame,
+  Wrench,
 } from "lucide-react"
 import { Button } from "./ui/button"
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts"
@@ -31,7 +33,7 @@ interface OverviewDashboardProps {
   onSelectWorkload: (w: WorkloadSummary) => void
   onSelectCluster: (cluster: string) => void
   onSelectType?: (type: string) => void
-  onSelectView?: (view: string) => void
+  onSelectView?: (view: string, filters?: Record<string, string>) => void
   onShowStale?: () => void
 }
 
@@ -78,8 +80,63 @@ function namespaceLabel(name: string) {
   return name && name !== "_" ? name : "Cluster-scoped"
 }
 
+// What to fix first: what attackers already use, then the images whose update
+// solves the most.
+function StartHere({ insights, onSelectView }: { insights: { cves: VulnerabilityList; images: ImageEntry[] }; onSelectView: (view: string, filters?: Record<string, string>) => void }) {
+  const exploited = insights.cves.items
+  const images = insights.images.filter((image) => (image.cves?.fixable ?? 0) > 0)
+  if (exploited.length === 0 && images.length === 0) return null
+  return (
+    <section aria-label="Where to start" className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="rounded-2xl border bg-card p-5 shadow-sm">
+        <div className="mb-3 flex items-baseline justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-base font-semibold"><Flame className="h-4 w-4 self-center text-red-500" aria-hidden="true" />Used by attackers</h3>
+          {exploited.length > 0 && <button onClick={() => onSelectView("cves", { exploited: "true" })} className="text-xs font-medium text-primary hover:underline">All {insights.cves.total} →</button>}
+        </div>
+        {exploited.length === 0 && <p className="py-4 text-sm text-muted-foreground">No vulnerability is marked as exploited.</p>}
+        <ul className="space-y-2">
+          {exploited.slice(0, 5).map((item) => (
+            <li key={item.id}>
+              <button onClick={() => onSelectView("cves", { exploited: "true", search: item.id })} className="w-full rounded-xl border bg-background/40 p-3 text-left hover:bg-muted/50">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-sm font-semibold">{item.id}</span>
+                  <span className="text-xs capitalize text-muted-foreground">{item.severity}</span>
+                  <span className={cn("text-xs font-medium", item.fixable ? "text-green-700 dark:text-green-400" : "text-muted-foreground")}>{item.fixable ? "fix available" : "no fix yet"}</span>
+                </span>
+                <span className="block truncate text-xs text-muted-foreground">{[...new Set(item.occurrences.map((o) => o.workload))].join(", ")}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div className="rounded-2xl border bg-card p-5 shadow-sm">
+        <div className="mb-3 flex items-baseline justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-base font-semibold"><Wrench className="h-4 w-4 self-center text-green-600" aria-hidden="true" />Most to gain from an update</h3>
+          <button onClick={() => onSelectView("images", { sort: "fixable" })} className="text-xs font-medium text-primary hover:underline">All images →</button>
+        </div>
+        {images.length === 0 && <p className="py-4 text-sm text-muted-foreground">No critical or high vulnerability has a fix.</p>}
+        <ul className="space-y-2">
+          {images.map((image) => (
+            <li key={`${image.image}@${image.digest ?? ""}`}>
+              <button onClick={() => onSelectView("cves", { image: image.image, fixable: "true", severity: "critical,high" })} className="flex w-full items-center justify-between gap-3 rounded-xl border bg-background/40 p-3 text-left hover:bg-muted/50">
+                <span className="min-w-0">
+                  <span className="block truncate text-sm font-semibold">{[...new Set(image.workloads.map((w) => w.name))].join(", ")}</span>
+                  <span className="block truncate font-mono text-xs text-muted-foreground" title={image.image}>{image.image}</span>
+                </span>
+                <span className="flex-shrink-0 text-xs font-medium text-green-700 dark:text-green-400">{image.cves!.fixable} critical/high with a fix</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
+  )
+}
+
 function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelectWorkload, onSelectCluster, onSelectType, onSelectView, onShowStale }: OverviewDashboardProps) {
   const [data, setData] = useState<ClusterOverview | null>(null)
+  // Distinct CVEs and where to start; the page works without them.
+  const [insights, setInsights] = useState<{ cves: VulnerabilityList; images: ImageEntry[] } | null>(null)
   const [trends, setTrends] = useState<TrendRecord[]>([])
   const [days, setDays] = useState<number>(30)
   const [loading, setLoading] = useState(true)
@@ -123,6 +180,17 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
     return () => controller.abort()
   }, [selectedCluster, retryCount, days])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    void Promise.all([
+      api.getVulnerabilities({ cluster: selectedCluster, exploited: true }, controller.signal),
+      api.getImages({ cluster: selectedCluster, sort: "fixable", limit: 5 }, controller.signal),
+    ])
+      .then(([cves, images]) => { if (!controller.signal.aborted) setInsights(cves.indexed ? { cves, images: images.items } : null) })
+      .catch(() => { if (!controller.signal.aborted) setInsights(null) })
+    return () => controller.abort()
+  }, [selectedCluster, retryCount])
+
   const trend = useMemo(() => vulnerabilityTrend(trends), [trends])
   const chartData = useMemo(() => trendPoints(trend.records, days), [trend, days])
 
@@ -152,7 +220,9 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
     { key: "misconfigurations", label: "Misconfigurations", hint: "Config & infra checks", icon: ClipboardCheck, totals: families.misconfigurations, type: "configauditreports" },
     { key: "rbac", label: "RBAC", hint: "Risky roles & bindings", icon: Users, totals: families.rbac, type: "rbacassessmentreports" },
     { key: "secrets", label: "Exposed secrets", hint: "Secrets in images", icon: KeyRound, totals: families.secrets, type: "exposedsecretreports" },
-  ] : []
+  // A check that never ran must not look like one that found nothing.
+  ].filter((family) => family.totals.reports > 0) : []
+  const showCompliance = (families?.compliance.reports ?? 0) > 0
 
   return (
     <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500 ease-out">
@@ -185,13 +255,28 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
             {SEVERITY_TILES.map((sev) => {
               const count = vulns[sev.key]
               const fixableCount = vulns[`fixable_${sev.key}` as const]
+              const distinct = insights?.cves.summary.severities[sev.key]
+              if (distinct && onSelectView && !distinct.unlisted) {
+                return (
+                  <button key={sev.key} onClick={() => onSelectView("cves", { severity: sev.key })}
+                    className={`text-left p-4 rounded-2xl border ${sev.bg} flex items-start justify-between shadow-xs hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50`}>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{sev.label}</p>
+                      <p className={`text-3xl font-bold mt-1 tracking-tight ${sev.color}`}>{distinct.cves.toLocaleString()}{distinct.partial ? "+" : ""}</p>
+                      <p className="text-xs text-muted-foreground mt-0.5" title="Vulnerabilities with a fixed version in at least one place">{distinct.fixable.toLocaleString()} with a fix</p>
+                      <p className="text-xs text-muted-foreground" title="Every package of every workload counted">{count.toLocaleString()} findings</p>
+                    </div>
+                    <sev.icon className={`h-5 w-5 ${sev.color}`} aria-hidden="true" />
+                  </button>
+                )
+              }
               return (
                 <div key={sev.key} className={`p-4 rounded-2xl border ${sev.bg} flex items-start justify-between shadow-xs`}>
                   <div>
                     <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{sev.label}</p>
                     <p className={`text-3xl font-bold mt-1 tracking-tight ${sev.color}`}>{count.toLocaleString()}</p>
                     <p className="text-xs text-muted-foreground mt-0.5" title="Findings with a fixed version available">
-                      {fixableCount.toLocaleString()} fixable
+                      {insights ? "findings, most not listed in the reports" : `${fixableCount.toLocaleString()} fixable`}
                     </p>
                   </div>
                   <sev.icon className={`h-5 w-5 ${sev.color}`} aria-hidden="true" />
@@ -199,6 +284,12 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
               )
             })}
           </div>
+          {insights && (
+            <p className="text-xs text-muted-foreground">
+              Large numbers: distinct vulnerabilities, or findings where it says so. Findings count one again for each package and workload that has it.
+              {SEVERITY_TILES.some((sev) => insights.cves.summary.severities[sev.key].partial && !insights.cves.summary.severities[sev.key].unlisted) && " +: some reports are too large to list all of theirs."}
+            </p>
+          )}
         </section>
       ) : (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -211,7 +302,9 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
         </div>
       )}
 
-      {families && (
+      {insights && onSelectView && <StartHere insights={insights} onSelectView={onSelectView} />}
+
+      {families && (otherFamilies.length > 0 || showCompliance) && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {otherFamilies.map((family) => (
             <button
@@ -239,7 +332,7 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
               </div>
             </button>
           ))}
-          <button
+          {showCompliance && <button
             onClick={() => onSelectType?.("clustercompliancereports")}
             className="text-left p-4 rounded-2xl border bg-card hover:bg-muted/40 transition-colors"
           >
@@ -252,7 +345,7 @@ function OverviewDashboardInternal({ selectedCluster, onSelectNamespace, onSelec
               <span className="px-2 py-0.5 rounded bg-green-500/10 text-green-600 dark:text-green-400 font-medium">{families.compliance.pass} pass</span>
               <span className="px-2 py-0.5 rounded bg-red-500/10 text-red-500 font-medium">{families.compliance.fail} fail</span>
             </div>
-          </button>
+          </button>}
         </div>
       )}
 

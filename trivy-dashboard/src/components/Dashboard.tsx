@@ -15,6 +15,9 @@ const GlobalHub = lazy(() => import("./GlobalHub").then((module) => ({ default: 
 const CveView = lazy(() => import("./CveView").then((module) => ({ default: module.CveView })))
 const ImagesView = lazy(() => import("./ImagesView").then((module) => ({ default: module.ImagesView })))
 
+// Filters of the CVE and image views, cleared when leaving them.
+const NO_VIEW_FILTERS = { severity: null, fixable: null, exploited: null, image: null }
+
 const METADATA_REFRESH_INTERVAL = 30000
 const COUNTS_REFRESH_INTERVAL = 15000
 // Must stay below METADATA_REFRESH_INTERVAL so polling always revalidates.
@@ -65,7 +68,7 @@ export function Dashboard({ username, onLogout }: DashboardProps) {
   }, [selectedCluster])
 
   // Update URL params helper
-  const updateUrlParams = useCallback((updates: Record<string, string | null>) => {
+  const updateUrlParams = useCallback((updates: Record<string, string | null>, replace = true) => {
     setSearchParams(prev => {
       const newParams = new URLSearchParams(prev)
       Object.entries(updates).forEach(([key, value]) => {
@@ -76,7 +79,7 @@ export function Dashboard({ username, onLogout }: DashboardProps) {
         }
       })
       return newParams
-    }, { replace: true })
+    }, { replace })
   }, [setSearchParams])
 
   // Handle cluster selection
@@ -96,6 +99,7 @@ export function Dashboard({ username, onLogout }: DashboardProps) {
   // Handle type selection
   const handleSelectType = useCallback((type: string) => {
     updateUrlParams({
+      ...NO_VIEW_FILTERS,
       type,
       view: null,
       reportType: null,
@@ -104,11 +108,11 @@ export function Dashboard({ username, onLogout }: DashboardProps) {
       sort: null,
       report: null,
       reportNamespace: null,
-    })
+    }, false)
   }, [updateUrlParams])
 
-  const handleSelectView = useCallback((view: string) => {
-    updateUrlParams({ view, type: null, reportType: null, search: null, sort: null, report: null, reportNamespace: null })
+  const handleSelectView = useCallback((view: string, filters: Record<string, string> = {}) => {
+    updateUrlParams({ ...NO_VIEW_FILTERS, view, type: null, reportType: null, search: null, sort: null, report: null, reportNamespace: null, ...filters }, false)
   }, [updateUrlParams])
 
   const handleShowStale = useCallback(() => {
@@ -488,7 +492,7 @@ export function Dashboard({ username, onLogout }: DashboardProps) {
             <Suspense fallback={<div className="flex h-[60vh] items-center justify-center"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></div>}>
               {selectedView === "cves"
                 ? <CveView cluster={selectedCluster} namespace={searchParams.get("namespace") || undefined} onOpenReport={handleOpenReport} />
-                : <ImagesView cluster={selectedCluster} namespace={searchParams.get("namespace") || undefined} onOpenReport={handleOpenReport} />}
+                : <ImagesView cluster={selectedCluster} namespace={searchParams.get("namespace") || undefined} onOpenReport={handleOpenReport} onSelectView={handleSelectView} />}
             </Suspense>
           ) : selectedType ? (
             <ReportsList

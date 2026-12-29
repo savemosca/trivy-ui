@@ -192,13 +192,26 @@ export interface VulnerabilityEntry {
   severity: string
   title?: string
   fixable: boolean
+  exploited: boolean
   workloads: number
   images: number
   packages: string[]
   occurrences: VulnerabilityOccurrence[]
 }
 
+export type Severity = "critical" | "high" | "medium" | "low" | "unknown"
+
+// Distinct vulnerabilities. Partial: reports count more than they list;
+// unlisted: they list less than half.
+export interface VulnerabilitySummary {
+  severities: Record<Severity, { cves: number; fixable: number; partial?: boolean; unlisted?: boolean }>
+  exploited: number
+}
+
 export interface VulnerabilityList {
+  summary: VulnerabilitySummary
+  // What each filter would leave, with the other filters applied.
+  facets: { severities: Record<Severity, number>; fixable: number; exploited: number }
   total: number
   truncated: boolean
   indexed: boolean
@@ -218,6 +231,8 @@ export interface ImageEntry {
   workloads: { cluster: string; namespace: string; kind?: string; name: string; report: ReportRef }[]
   reports: ReportRef[]
   scanned_at?: string
+  // Distinct vulnerabilities; absent without the CVE index.
+  cves?: { severities: Partial<Record<Severity, number>>; partial?: Severity[]; unlisted?: Severity[]; fixable: number; exploited: number }
 }
 
 export interface ViewFilter {
@@ -226,6 +241,10 @@ export interface ViewFilter {
   search?: string
   severity?: string
   fixable?: boolean
+  exploited?: boolean
+  image?: string
+  sort?: string
+  limit?: number
 }
 
 function viewQuery(filter: ViewFilter): string {
@@ -235,6 +254,10 @@ function viewQuery(filter: ViewFilter): string {
   if (filter.search) params.set("search", filter.search)
   if (filter.severity) params.set("severity", filter.severity)
   if (filter.fixable) params.set("fixable", "true")
+  if (filter.exploited) params.set("exploited", "true")
+  if (filter.image) params.set("image", filter.image)
+  if (filter.sort) params.set("sort", filter.sort)
+  if (filter.limit) params.set("limit", String(filter.limit))
   const query = params.toString()
   return query ? `?${query}` : ""
 }

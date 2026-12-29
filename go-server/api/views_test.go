@@ -195,3 +195,55 @@ func TestAggregateOverviewCountsStaleReports(t *testing.T) {
 		t.Fatalf("stale=%d after=%d", overview.StaleReports, overview.StaleAfterHours)
 	}
 }
+
+func TestVulnerabilityFiltersAndCounts(t *testing.T) {
+	now := time.Now()
+	exploited := []interface{}{"CVE-9", "low", "openssh", "1", "", "[Exploited] a hole"}
+	h := viewsHandler(
+		// CVE-1 in two packages is one vulnerability; one medium finding is counted but not listed.
+		vulnReport("default", "web-7d9f6b5c4", "app", "library/nginx:1.27", now, counts(2, 1, 1, 1, 0),
+			finding("CVE-1", "critical", "libssl", "3.0.1", "3.0.9"),
+			finding("CVE-1", "critical", "openssl", "3.0.1", "3.0.9"),
+			finding("CVE-2", "high", "zlib", "1.2", ""), exploited),
+		vulnReport("media", "db-5f69475449", "db", "library/postgres:15", now, counts(0, 2, 0, 0, 0),
+			finding("CVE-3", "high", "libxml2", "2.9", "3"),
+			finding("CVE-4", "high", "libxml2", "2.9", "3")),
+	)
+	get := func(query string) (map[string]interface{}, []interface{}) {
+		data := getJSON(t, h.GetVulnerabilities, "/api/v1/vulnerabilities?"+query)
+		return data, data["items"].([]interface{})
+	}
+	data, items := get("")
+	first := items[0].(map[string]interface{})
+	if first["id"] != "CVE-9" || first["exploited"] != true || first["title"] != "a hole" {
+		t.Fatalf("exploited first, without the mark: %v", first)
+	}
+	summary := data["summary"].(map[string]interface{})
+	severities := summary["severities"].(map[string]interface{})
+	critical := severities["critical"].(map[string]interface{})
+	medium := severities["medium"].(map[string]interface{})
+	if critical["cves"] != float64(1) || critical["fixable"] != float64(1) || critical["partial"] != nil || medium["partial"] != true || medium["unlisted"] != true || critical["unlisted"] != nil || summary["exploited"] != float64(1) {
+		t.Fatalf("summary = %v", summary)
+	}
+	for query, want := range map[string]int{"exploited=true": 1, "search=exploited": 1, "image=index.docker.io/library/postgres:15": 2, "severity=low&fixable=true": 0} {
+		if _, items := get(query); len(items) != want {
+			t.Errorf("%s: %d items, want %d", query, len(items), want)
+		}
+	}
+	data, _ = get("severity=high&fixable=true")
+	facets := data["facets"].(map[string]interface{})
+	bySeverity := facets["severities"].(map[string]interface{})
+	if bySeverity["critical"] != float64(1) || bySeverity["high"] != float64(2) || bySeverity["low"] != float64(0) || facets["fixable"] != float64(2) || facets["exploited"] != float64(0) {
+		t.Fatalf("facets = %v", facets)
+	}
+
+	images := getJSON(t, h.GetImages, "/api/v1/images")["items"].([]interface{})
+	nginx := images[0].(map[string]interface{})["cves"].(map[string]interface{})
+	if nginx["severities"].(map[string]interface{})["critical"] != float64(1) || nginx["fixable"] != float64(1) || nginx["exploited"] != float64(1) || len(nginx["unlisted"].([]interface{})) != 1 || nginx["partial"] != nil {
+		t.Fatalf("nginx = %v", nginx)
+	}
+	byFixable := getJSON(t, h.GetImages, "/api/v1/images?sort=fixable&limit=1")
+	if top := byFixable["items"].([]interface{}); len(top) != 1 || byFixable["total"] != float64(2) || top[0].(map[string]interface{})["image"] != "index.docker.io/library/postgres:15" {
+		t.Fatalf("by fixable = %v", byFixable)
+	}
+}

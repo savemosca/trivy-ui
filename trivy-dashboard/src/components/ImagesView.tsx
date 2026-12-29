@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
-import { Download, Loader2, Search, ShieldCheck } from "lucide-react"
+import { useSearchParams } from "react-router-dom"
+import { Download, Flame, Loader2, Search, ShieldCheck } from "lucide-react"
 import { api, type ImageEntry, type ReportRef } from "../api/client"
 import { Button } from "./ui/button"
 import { useDebounce } from "../hooks/useDebounce"
@@ -10,7 +11,13 @@ interface ImagesViewProps {
   cluster?: string
   namespace?: string
   onOpenReport: (ref: ReportRef) => void
+  onSelectView: (view: string, filters?: Record<string, string>) => void
 }
+
+const SORTS = [
+  { key: "", label: "Most severe" },
+  { key: "fixable", label: "Most to gain from an update" },
+] as const
 
 const PILLS = [
   { key: "critical", label: "CRIT", className: "bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-400" },
@@ -21,8 +28,16 @@ const PILLS = [
 ] as const
 
 // Each image once, however many workloads run it: which image to rebuild.
-export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps) {
-  const [search, setSearch] = useState("")
+export function ImagesView({ cluster, namespace, onOpenReport, onSelectView }: ImagesViewProps) {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const search = searchParams.get("search") ?? ""
+  const sort = searchParams.get("sort") ?? ""
+  const setFilter = (key: string, value: string) => setSearchParams((previous) => {
+    const next = new URLSearchParams(previous)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    return next
+  }, { replace: true })
   const [items, setItems] = useState<ImageEntry[] | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>()
@@ -33,23 +48,24 @@ export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps
     void Promise.resolve().then(() => {
       setLoading(true)
       setError(undefined)
-      api.getImages({ cluster, namespace, search: debouncedSearch }, controller.signal)
+      api.getImages({ cluster, namespace, search: debouncedSearch, sort }, controller.signal)
         .then((data) => setItems(data.items))
         .catch((err) => {
           if (!(err instanceof Error && err.name === "AbortError")) setError(err instanceof Error ? err.message : "Failed to load images")
         })
-        .finally(() => setLoading(false))
+        .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     })
     return () => controller.abort()
-  }, [cluster, namespace, debouncedSearch])
+  }, [cluster, namespace, debouncedSearch, sort])
 
   const exportCSV = () => downloadCSV(
     (items ?? []).map((item) => ({
-      image: item.image, digest: item.digest, critical: item.critical, high: item.high, medium: item.medium, low: item.low,
+      image: item.image, digest: item.digest, exploited: item.cves?.exploited, critical_cves: item.cves?.severities.critical ?? 0,
+      high_cves: item.cves?.severities.high ?? 0, fixable_cves: item.cves?.fixable, critical: item.critical, high: item.high, medium: item.medium, low: item.low,
       unknown: item.unknown, fixable_critical: item.fixable_critical, fixable_high: item.fixable_high,
       workloads: item.workloads.map((w) => `${w.namespace}/${w.name}`).join(" "), scanned_at: item.scanned_at,
     })),
-    ["image", "digest", "critical", "high", "medium", "low", "unknown", "fixable_critical", "fixable_high", "workloads", "scanned_at"],
+    ["image", "digest", "exploited", "critical_cves", "high_cves", "fixable_cves", "critical", "high", "medium", "low", "unknown", "fixable_critical", "fixable_high", "workloads", "scanned_at"],
     exportFilename("images", "csv"),
   )
 
@@ -58,13 +74,14 @@ export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2 className="text-2xl font-bold">Images</h2>
-          <p className="text-sm text-muted-foreground">Vulnerabilities per container image, once per image however many workloads run it.</p>
+          <p className="text-sm text-muted-foreground">Distinct vulnerabilities in each image, however many packages have them or workloads run it. Dashed: findings, one for each package, that the report mostly counts without listing.</p>
         </div>
         <Button variant="outline" size="sm" className="gap-1.5" disabled={!items?.length} onClick={exportCSV}>
           <Download className="h-4 w-4" />CSV
         </Button>
       </div>
-      <div className="relative">
+      <div className="flex flex-col lg:flex-row gap-3">
+      <div className="relative flex-1">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" aria-hidden="true" />
         <input
           type="search"
@@ -72,8 +89,15 @@ export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps
           className="w-full pl-10 pr-3 py-2.5 rounded-xl border bg-background text-sm outline-none focus:ring-2 focus:ring-primary/50"
           placeholder="Image, workload or namespace…"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => setFilter("search", e.target.value)}
         />
+      </div>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Order">
+          {SORTS.map((option) => (
+            <Button key={option.key} size="sm" variant={sort === option.key ? "default" : "outline"} className="h-10 text-xs"
+              aria-pressed={sort === option.key} onClick={() => setFilter("sort", option.key)}>{option.label}</Button>
+          ))}
+        </div>
       </div>
       <p className="text-sm text-muted-foreground" aria-live="polite">
         {loading ? "Loading…" : items ? `${items.length} images` : ""}
@@ -87,7 +111,8 @@ export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps
       )}
       <ul className="space-y-2">
         {(items ?? []).map((item) => {
-          const fixable = item.fixable_critical + item.fixable_high
+          const fixable = item.cves ? item.cves.fixable : item.fixable_critical + item.fixable_high
+          const openCves = (filters: Record<string, string>) => onSelectView("cves", { image: item.image, ...filters })
           const age = scanAge(item.scanned_at)
           return (
             <li key={`${item.image}@${item.digest ?? ""}`} className="rounded-xl border bg-card p-3 space-y-2">
@@ -96,12 +121,29 @@ export function ImagesView({ cluster, namespace, onOpenReport }: ImagesViewProps
                 {item.digest && <span className="font-mono text-[10px] text-muted-foreground" title={item.digest}>{item.digest.slice(0, 19)}</span>}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {PILLS.map((pill) => item[pill.key] > 0 && (
-                  <span key={pill.key} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-xs font-medium ${pill.className}`}>
-                    {item[pill.key]} <span className="text-[9px] font-bold opacity-75">{pill.label}</span>
-                  </span>
-                ))}
-                {fixable > 0 && <span className="text-xs text-muted-foreground">{fixable} Critical/High fixable</span>}
+                {(item.cves?.exploited ?? 0) > 0 && (
+                  <button onClick={() => openCves({ exploited: "true" })}
+                    className="inline-flex items-center gap-1 rounded-full bg-red-600 px-1.5 py-0.5 text-xs font-medium text-white hover:underline">
+                    <Flame className="h-3 w-3" aria-hidden="true" />{item.cves!.exploited} exploited
+                  </button>
+                )}
+                {PILLS.map((pill) => {
+                  if (item[pill.key] === 0) return null
+                  const listed = item.cves?.severities[pill.key] ?? 0
+                  const className = `inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-xs font-medium ${pill.className}`
+                  const label = <span className="text-[9px] font-bold opacity-75">{pill.label}</span>
+                  const findings = `${item[pill.key].toLocaleString()} findings: one for each package`
+                  // The report counts these without listing them.
+                  if (listed === 0 || item.cves?.unlisted?.includes(pill.key)) return <span key={pill.key} className={`${className} border border-dashed border-current`} title={`${findings}, most not listed in the report`}>{item[pill.key]} {label}</span>
+                  return (
+                    <button key={pill.key} className={`${className} hover:underline`} title={findings} onClick={() => openCves({ severity: pill.key })}>
+                      {listed}{item.cves?.partial?.includes(pill.key) ? "+" : ""} {label}
+                    </button>
+                  )
+                })}
+                {fixable > 0 && (item.cves
+                  ? <button className="text-xs font-medium text-green-700 dark:text-green-400 hover:underline" onClick={() => openCves({ fixable: "true", severity: "critical,high" })}>{fixable} critical/high with a fix</button>
+                  : <span className="text-xs text-muted-foreground">{fixable} Critical/High fixable</span>)}
                 {age && <span className={`text-xs ${age.stale ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}>scanned {age.label}</span>}
               </div>
               <div className="flex flex-wrap gap-1.5">
